@@ -1,9 +1,18 @@
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 import threading
+
 from pathlib import Path
 
-import PDFProcessor
+try:
+    from tkinterdnd2 import DND_FILES, TkinterDnD
+    DRAG_DROP_AVAILABLE = True
+except ImportError:
+    DRAG_DROP_AVAILABLE = False
+    print("Warning: tkinterdnd2 not installed. Drag-and-drop will be disabled.")
+    print("Install with: pip install tkinterdnd2")
+
+import PDFProcessor_wo_ocr
 
 
 class ModernPDFApp:
@@ -19,6 +28,10 @@ class ModernPDFApp:
         self.current_df = None
         self.progress_var = tk.DoubleVar()
         self.status_var = tk.StringVar(value="Ready")
+        
+        # Processing settings
+        self.dpi_var = tk.IntVar(value=300)  # Default DPI
+        self.conf_var = tk.DoubleVar(value=0.25)  # Default confidence threshold
 
         # Configure modern styling
         self.configure_styles()
@@ -217,6 +230,14 @@ class ModernPDFApp:
                                  bg="#ffffff",
                                  fg="#6c757d")
         formats_label.pack(pady=(15, 0))
+        
+        # Current settings info
+        settings_info = tk.Label(upload_content,
+                                text=f"DPI: {self.dpi_var.get()} | Confidence: {self.conf_var.get():.2f}",
+                                font=('Segoe UI', 8),
+                                bg="#ffffff",
+                                fg="#009DF0")
+        settings_info.pack(pady=(5, 0))
 
     def show_data_view(self, dataframe):
         """Show the data grid view"""
@@ -285,6 +306,12 @@ class ModernPDFApp:
         right_frame = ttk.Frame(toolbar, style="Modern.TFrame")
         right_frame.pack(side=tk.RIGHT)
 
+        self.settings_button = ttk.Button(right_frame,
+                                         text="⚙️ Settings",
+                                         command=self.show_settings,
+                                         style="Secondary.TButton")
+        self.settings_button.pack(side=tk.RIGHT, padx=(0, 10))
+
         self.reset_button = ttk.Button(right_frame,
                                        text="🔄 Load New PDF",
                                        command=self.reset_ui,
@@ -339,20 +366,34 @@ class ModernPDFApp:
 
     def setup_drag_drop(self):
         """Setup drag and drop functionality"""
-        try:
-            # This would require tkinterdnd2 package
-            # self.upload_card.drop_target_register(DND_FILES)
-            # self.upload_card.dnd_bind('<<Drop>>', self.on_drop)
-            pass
-        except:
-            # Fallback if drag-drop library not available
-            pass
+        if DRAG_DROP_AVAILABLE and hasattr(self, 'upload_card'):
+            try:
+                self.upload_card.drop_target_register(DND_FILES)
+                self.upload_card.dnd_bind('<<Drop>>', self.on_drop)
+                
+                # Update the upload label to indicate drag-drop is active
+                for widget in self.upload_card.winfo_children():
+                    if isinstance(widget, ttk.Frame):
+                        for child in widget.winfo_children():
+                            if isinstance(child, tk.Label) and "Drag and drop" in child.cget("text"):
+                                child.config(fg="#009DF0")  # Highlight to show it's active
+            except Exception as e:
+                print(f"Could not setup drag-and-drop: {e}")
 
     def on_drop(self, event):
         """Handle dropped files"""
-        if hasattr(event, 'data'):
-            file_path = event.data.strip('{}')
-            self.handle_file(file_path)
+        try:
+            # Extract file path from drop event
+            files = self.root.tk.splitlist(event.data)
+            if files:
+                file_path = files[0]  # Take the first file if multiple are dropped
+                # Remove curly braces and quotes if present
+                file_path = file_path.strip('{}').strip('"').strip("'")
+                
+                if file_path:
+                    self.handle_file(file_path)
+        except Exception as e:
+            messagebox.showerror("Drop Error", f"Failed to process dropped file:\n{str(e)}")
 
     def browse_file(self):
         """Open file browser dialog"""
@@ -379,15 +420,33 @@ class ModernPDFApp:
     def process_pdf(self, file_path):
         """Process PDF file (mock implementation)"""
         try:
-            # Mock progress updates
-            for i in range(0, 101, 10):
-                self.root.after(0, lambda p=i: self.update_progress(p))
-                threading.Event().wait(0.2)  # Simulate processing time
-
-            # Mock dataframe creation (replace with actual PDFProcessor call)
+            # Process PDF with YOLO model
             import pandas as pd
-
-            df = PDFProcessor.get_data_from_pdf_easyocr(file_path,self.update_progress)
+            
+            # Use the latest trained model weights
+            model_path = "runs/detect/train27/weights/best.pt"
+            
+            # Get current settings
+            dpi = self.dpi_var.get()
+            conf = self.conf_var.get()
+            
+            # Update status with settings info
+            self.root.after(0, lambda: self.status_var.set(
+                f"Processing with DPI={dpi}, Confidence={conf:.2f}..."
+            ))
+            
+            # Process PDF and get detection results
+            results = PDFProcessor_wo_ocr.process_pdf_with_yolo(
+                pdf_path=file_path,
+                yolo_model_path=model_path,
+                out_json_path=None,  # Don't save JSON, just return results
+                dpi=dpi,
+                conf=conf,
+                progress_callback=self.update_progress
+            )
+            
+            # Convert results to DataFrame for display
+            df = pd.DataFrame(results)
 
             self.current_df = df
             self.root.after(0, lambda: self.show_data_view(df))
@@ -430,9 +489,154 @@ class ModernPDFApp:
         self.status_var.set("Ready")
         self.show_upload_ui()
 
+    def show_settings(self):
+        """Show settings dialog for DPI and confidence threshold"""
+        settings_window = tk.Toplevel(self.root)
+        settings_window.title("Processing Settings")
+        settings_window.geometry("400x300")
+        settings_window.resizable(False, False)
+        settings_window.configure(bg="#f8f9fa")
+        
+        # Center the window
+        settings_window.transient(self.root)
+        settings_window.grab_set()
+        
+        # Main frame
+        main_frame = ttk.Frame(settings_window, style="Modern.TFrame", padding=20)
+        main_frame.pack(fill=tk.BOTH, expand=True)
+        
+        # Title
+        title_label = tk.Label(main_frame,
+                              text="Processing Settings",
+                              font=('Segoe UI', 16, 'bold'),
+                              bg="#f8f9fa",
+                              fg="#212529")
+        title_label.pack(pady=(0, 20))
+        
+        # DPI Setting
+        dpi_frame = ttk.Frame(main_frame, style="Modern.TFrame")
+        dpi_frame.pack(fill=tk.X, pady=10)
+        
+        dpi_label = tk.Label(dpi_frame,
+                            text="PDF Rendering DPI:",
+                            font=('Segoe UI', 10),
+                            bg="#f8f9fa",
+                            fg="#495057")
+        dpi_label.pack(anchor=tk.W)
+        
+        dpi_info = tk.Label(dpi_frame,
+                           text="Higher DPI = better quality but slower processing",
+                           font=('Segoe UI', 8),
+                           bg="#f8f9fa",
+                           fg="#6c757d")
+        dpi_info.pack(anchor=tk.W, pady=(2, 5))
+        
+        dpi_spinbox = ttk.Spinbox(dpi_frame,
+                                  from_=150,
+                                  to=600,
+                                  increment=50,
+                                  textvariable=self.dpi_var,
+                                  width=10,
+                                  font=('Segoe UI', 10))
+        dpi_spinbox.pack(anchor=tk.W)
+        
+        # Confidence Threshold Setting
+        conf_frame = ttk.Frame(main_frame, style="Modern.TFrame")
+        conf_frame.pack(fill=tk.X, pady=10)
+        
+        conf_label = tk.Label(conf_frame,
+                             text="Detection Confidence Threshold:",
+                             font=('Segoe UI', 10),
+                             bg="#f8f9fa",
+                             fg="#495057")
+        conf_label.pack(anchor=tk.W)
+        
+        conf_info = tk.Label(conf_frame,
+                            text="Lower = more detections, Higher = fewer false positives",
+                            font=('Segoe UI', 8),
+                            bg="#f8f9fa",
+                            fg="#6c757d")
+        conf_info.pack(anchor=tk.W, pady=(2, 5))
+        
+        conf_scale_frame = ttk.Frame(conf_frame, style="Modern.TFrame")
+        conf_scale_frame.pack(fill=tk.X)
+        
+        conf_scale = ttk.Scale(conf_scale_frame,
+                              from_=0.1,
+                              to=0.9,
+                              variable=self.conf_var,
+                              orient=tk.HORIZONTAL)
+        conf_scale.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        
+        conf_value_label = tk.Label(conf_scale_frame,
+                                    textvariable=self.conf_var,
+                                    font=('Segoe UI', 10),
+                                    bg="#f8f9fa",
+                                    fg="#212529",
+                                    width=5)
+        conf_value_label.pack(side=tk.LEFT, padx=(10, 0))
+        
+        # Update label when scale changes
+        def update_conf_label(*args):
+            conf_value_label.config(text=f"{self.conf_var.get():.2f}")
+        self.conf_var.trace_add('write', update_conf_label)
+        update_conf_label()
+        
+        # Preset buttons
+        preset_frame = ttk.Frame(main_frame, style="Modern.TFrame")
+        preset_frame.pack(fill=tk.X, pady=20)
+        
+        preset_label = tk.Label(preset_frame,
+                               text="Quick Presets:",
+                               font=('Segoe UI', 10),
+                               bg="#f8f9fa",
+                               fg="#495057")
+        preset_label.pack(anchor=tk.W, pady=(0, 5))
+        
+        preset_buttons_frame = ttk.Frame(preset_frame, style="Modern.TFrame")
+        preset_buttons_frame.pack(fill=tk.X)
+        
+        def apply_preset(dpi, conf):
+            self.dpi_var.set(dpi)
+            self.conf_var.set(conf)
+        
+        ttk.Button(preset_buttons_frame,
+                  text="Fast (200 DPI)",
+                  command=lambda: apply_preset(200, 0.30),
+                  style="Secondary.TButton").pack(side=tk.LEFT, padx=(0, 5))
+        
+        ttk.Button(preset_buttons_frame,
+                  text="Balanced (300 DPI)",
+                  command=lambda: apply_preset(300, 0.25),
+                  style="Secondary.TButton").pack(side=tk.LEFT, padx=(0, 5))
+        
+        ttk.Button(preset_buttons_frame,
+                  text="Quality (400 DPI)",
+                  command=lambda: apply_preset(400, 0.20),
+                  style="Secondary.TButton").pack(side=tk.LEFT)
+        
+        # Buttons
+        button_frame = ttk.Frame(main_frame, style="Modern.TFrame")
+        button_frame.pack(fill=tk.X, pady=(20, 0))
+        
+        ttk.Button(button_frame,
+                  text="Apply",
+                  command=settings_window.destroy,
+                  style="Modern.TButton").pack(side=tk.RIGHT, padx=(5, 0))
+        
+        ttk.Button(button_frame,
+                  text="Cancel",
+                  command=lambda: [self.dpi_var.set(300), self.conf_var.set(0.25), settings_window.destroy()],
+                  style="Secondary.TButton").pack(side=tk.RIGHT)
 
-# Example usage
+
+
 if __name__ == "__main__":
-    root = tk.Tk()
+    # Use TkinterDnD root if available for drag-and-drop support
+    if DRAG_DROP_AVAILABLE:
+        root = TkinterDnD.Tk()
+    else:
+        root = tk.Tk()
+    
     app = ModernPDFApp(root)
     root.mainloop()
